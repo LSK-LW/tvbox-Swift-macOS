@@ -133,6 +133,36 @@ private final class AVPlayerLayerNSView: NSView {
 #endif
 
 #if os(iOS)
+/// 跳转后可能先读到目标时间，再收到旧的解码时间。正常采样继续通过，
+/// 短暂的异常读数不进入进度条和观看记录。新的手动跳转会重建此窗口。
+struct SeekProgressWindow {
+    private(set) var lastSeconds: Double
+    private var lastAdvance: TimeInterval
+    private let deadline: TimeInterval
+
+    init(seconds: Double, now: TimeInterval) {
+        lastSeconds = seconds
+        lastAdvance = now
+        deadline = now + 3
+    }
+
+    func expired(at now: TimeInterval) -> Bool { now >= deadline }
+
+    mutating func heldTime(for sample: Double, now: TimeInterval) -> Double? {
+        guard !expired(at: now) else { return nil }
+        // 最高 2 倍速，额外允许播放器的时间采样间隔和调度误差。
+        let maxAdvance = max(0, now - lastAdvance) * 2 + 1
+        guard sample.isFinite, sample >= lastSeconds, sample - lastSeconds <= maxAdvance else {
+            return lastSeconds
+        }
+        if sample > lastSeconds {
+            lastSeconds = sample
+            lastAdvance = now
+        }
+        return nil
+    }
+}
+
 /// 相对跳转以尚未完成的目标为基准。只有最新一次请求可以提交实际时间。
 @MainActor
 final class SystemPlayerSeeker {
@@ -147,19 +177,14 @@ final class SystemPlayerSeeker {
     private var latest: Request?
     private var activeID: UUID?
     private var timeout: Task<Void, Never>?
-    private var settling: (seconds: Double, deadline: TimeInterval)?
+    private var settling: SeekProgressWindow?
 
     func displayedTarget(for player: AVPlayer, sample: Double) -> Double? {
         guard owner === player, let item, item === player.currentItem else { return nil }
         if let latest { return latest.seconds }
-        guard let settling else { return nil }
-        // seek 完成回调可能早于新画面的时间采样。等待首个有效样本，失败时回到实际位置。
-        if (sample >= settling.seconds && sample - settling.seconds < 2) ||
-            ProcessInfo.processInfo.systemUptime >= settling.deadline {
-            self.settling = nil
-            return nil
-        }
-        return settling.seconds
+        let now = ProcessInfo.processInfo.systemUptime
+        if settling?.expired(at: now) == true { settling = nil }
+        return settling?.heldTime(for: sample, now: now)
     }
 
     func pendingTarget(for player: AVPlayer) -> Double? {
@@ -229,7 +254,7 @@ final class SystemPlayerSeeker {
         }
         self.latest = nil
         if finished {
-            settling = (latest.seconds, ProcessInfo.processInfo.systemUptime + 1.5)
+            settling = SeekProgressWindow(seconds: latest.seconds, now: ProcessInfo.processInfo.systemUptime)
         }
         // 中断或超时也要回读真实位置，不能把预览值存为历史进度。
         latest.completion()

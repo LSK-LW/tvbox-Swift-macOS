@@ -82,7 +82,7 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
     private var pendingSeekSeconds: Double?
     #if os(iOS)
     struct SeekRequest {
-        enum Action { case wait, retry, publish }
+        enum Action { case wait, retry, confirmed, timedOut }
 
         let seconds: Double
         let startedAt: TimeInterval
@@ -97,10 +97,10 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         mutating func observe(_ sample: Double, now: TimeInterval, paused: Bool) -> Action {
             let elapsed = now - startedAt
             let delta = sample - seconds
-            if delta >= 0 && delta <= 1.5 { return .publish }
+            if delta >= 0 && delta <= 1.5 { return .confirmed }
             // 暂停时解码器可能停留在旧时钟，恢复播放时再提交目标。
             if paused { return .wait }
-            if elapsed >= 3 { return .publish }
+            if elapsed >= 3 { return .timedOut }
             defer { previousSample = sample }
             // 旧画面仍在向前播放且明显偏离目标时，只补发一次，避免反复打断缓冲。
             if !didRetry, elapsed >= 1, let previousSample, sample > previousSample,
@@ -113,6 +113,7 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
     }
 
     private var requestedSeek: SeekRequest?
+    private var settling: SeekProgressWindow?
     private var pauseRequested = false
     #endif
     private var isLive = false
@@ -694,7 +695,9 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
     func seek(by offset: Double) {
         guard !isLive else { return }
         #if os(iOS)
-        let base = requestedSeek?.seconds ?? pendingSeekSeconds ?? currentSeconds()
+        let current = currentSeconds()
+        let held = settling?.heldTime(for: current, now: ProcessInfo.processInfo.systemUptime)
+        let base = requestedSeek?.seconds ?? pendingSeekSeconds ?? held ?? current
         var target = max(base + offset, 0)
         #else
         var target = max(currentTimeSeconds + offset, 0)
@@ -711,6 +714,7 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         let value = max(0, min(seconds, maxSeconds))
         #if os(iOS)
         // 新操作覆盖尚未执行的续播。打开媒体时由首次 playing 回调提交最后的目标。
+        settling = nil
         currentTimeSeconds = value
         if mediaPlayer.state == .opening && !mediaPlayer.isPlaying {
             requestedSeek = nil
@@ -824,18 +828,24 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
             }
             return
         }
+        let now = ProcessInfo.processInfo.systemUptime
         let confirmingSeek = requestedSeek != nil
         if var request = requestedSeek {
-            let action = request.observe(current, now: ProcessInfo.processInfo.systemUptime,
-                                         paused: pauseRequested)
+            let action = request.observe(current, now: now, paused: pauseRequested)
             switch action {
             case .wait, .retry:
                 requestedSeek = request
                 if action == .retry { setMediaTime(request.seconds) }
                 return
-            case .publish:
+            case .confirmed:
+                requestedSeek = nil
+                settling = SeekProgressWindow(seconds: current, now: now)
+            case .timedOut:
                 requestedSeek = nil
             }
+        } else {
+            if settling?.expired(at: now) == true { settling = nil }
+            if settling?.heldTime(for: current, now: now) != nil { return }
         }
         let sampledTime = current
         #else
@@ -1090,6 +1100,7 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
     
     private func resetProgressState() {
         #if os(iOS)
+        settling = nil
         requestedSeek = nil
         #endif
         if currentTimeSeconds != 0 {

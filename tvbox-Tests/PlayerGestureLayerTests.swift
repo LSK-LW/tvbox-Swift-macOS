@@ -247,6 +247,30 @@ final class PlayerFullScreenPlaybackTests: XCTestCase {
         XCTAssertNil(PlayerProgressBar.target(at: 50, width: 136, duration: .nan))
     }
 
+    func testLateDecoderSamplesCannotUndoAnAlreadyConfirmedSeek() {
+        // 真机录屏中，42:51 已经显示，随后约一秒被 42:10 覆盖，再恢复到 42:51。
+        let target: Double = 42 * 60 + 51
+        let stale: Double = 42 * 60 + 10
+        var window = SeekProgressWindow(seconds: target, now: 1.77)
+        XCTAssertNil(window.heldTime(for: target, now: 2.15))
+        XCTAssertEqual(window.heldTime(for: stale, now: 2.65), target)
+        XCTAssertEqual(window.heldTime(for: stale + 0.5, now: 3.15), target)
+        XCTAssertNil(window.heldTime(for: target, now: 3.67))
+        XCTAssertNil(window.heldTime(for: target + 1, now: 4.15))
+        XCTAssertEqual(window.heldTime(for: stale, now: 4.35), target + 1)
+        // 持续偏离时结束保护，不能让实际已失败的跳转永久锁住显示。
+        XCTAssertNil(window.heldTime(for: stale, now: 4.8))
+    }
+
+    func testRewindIgnoresOldForwardSamplesButAllowsDoubleSpeed() {
+        var window = SeekProgressWindow(seconds: 30, now: 0)
+        XCTAssertNil(window.heldTime(for: 31, now: 0.5))
+        XCTAssertEqual(window.heldTime(for: 75, now: 0.6), 31)
+        XCTAssertNil(window.heldTime(for: 32, now: 1))
+        XCTAssertEqual(window.heldTime(for: 31.95, now: 1.1), 32)
+        XCTAssertNil(window.heldTime(for: 33, now: 1.5))
+    }
+
     func testRapidScrubsWhilePlayingReachSecondTargetAndKeepAdvancing() async throws {
         let player = AVPlayer(url: try fixture())
         defer {
@@ -286,6 +310,9 @@ final class PlayerFullScreenPlaybackTests: XCTestCase {
         XCTAssertEqual(completions, 1)
         XCTAssertEqual(seeker.displayedTarget(for: player, sample: 0), 6)
         XCTAssertEqual(seeker.displayedTarget(for: player, sample: 5.98), 6)
+        XCTAssertNil(seeker.displayedTarget(for: player, sample: 6))
+        XCTAssertEqual(seeker.displayedTarget(for: player, sample: 0), 6)
+        XCTAssertEqual(seeker.displayedTarget(for: player, sample: 11), 6)
         XCTAssertNil(seeker.displayedTarget(for: player, sample: 6))
         XCTAssertEqual(player.currentTime().seconds, 6, accuracy: 0.15)
         seeker.seek(player, by: 60) {}
@@ -427,11 +454,11 @@ final class PlayerFullScreenPlaybackTests: XCTestCase {
         XCTAssertEqual(request.observe(5, now: 10.5, paused: false), .wait)
         XCTAssertEqual(request.observe(5.5, now: 11, paused: false), .retry)
         XCTAssertEqual(request.observe(6, now: 11.5, paused: false), .wait)
-        XCTAssertEqual(request.observe(7.5, now: 13, paused: false), .publish)
+        XCTAssertEqual(request.observe(7.5, now: 13, paused: false), .timedOut)
 
         var paused = VLCPlayerController.SeekRequest(seconds: 20, startedAt: 10)
         XCTAssertEqual(paused.observe(5, now: 15, paused: true), .wait)
-        XCTAssertEqual(paused.observe(20, now: 16, paused: true), .publish)
+        XCTAssertEqual(paused.observe(20, now: 16, paused: true), .confirmed)
     }
 
     func testVLCRapidScrubsWhilePlayingReachSecondTargetAndKeepAdvancing() async throws {
