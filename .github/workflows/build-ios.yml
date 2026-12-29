@@ -3,12 +3,16 @@ name: Build TVBox iOS IPA
 on:
   workflow_dispatch:
     inputs:
+      use_macos_26:
+        description: Use the macOS 26 Apple silicon runner instead of macOS 15 Intel
+        type: boolean
+        default: false
       build_ipa:
         description: Build the unsigned iOS device package
         type: boolean
         default: true
       test_player:
-        description: Run offline iOS player tests on the Intel simulator (Node gateway disabled)
+        description: Run iOS player tests with local video fixtures
         type: boolean
         default: false
 
@@ -19,7 +23,7 @@ jobs:
   test-player:
     if: inputs.test_player
     # NodeMobile ships an arm64 simulator slice only.
-    runs-on: macos-15-intel
+    runs-on: ${{ inputs.use_macos_26 && 'macos-26' || 'macos-15-intel' }}
     timeout-minutes: 40
     env:
       TVBOX_INCLUDE_LOCAL_CONFIG: '0'
@@ -28,6 +32,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Use offline-only test host on Intel
+        if: runner.arch == 'X64'
         run: |
           # Only this test job uses a stand-in for the unrelated Node gateway.
           cd Vendor/MobileNodeRuntime
@@ -66,7 +71,7 @@ jobs:
 
   build:
     if: inputs.build_ipa
-    runs-on: macos-15-intel
+    runs-on: ${{ inputs.use_macos_26 && 'macos-26' || 'macos-15-intel' }}
     timeout-minutes: 60
 
     env:
