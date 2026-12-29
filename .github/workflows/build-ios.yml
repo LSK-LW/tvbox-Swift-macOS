@@ -2,11 +2,45 @@ name: Build TVBox iOS IPA
 
 on:
   workflow_dispatch:
+    inputs:
+      test_player:
+        description: Run iOS player regression tests on a simulator
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
+  test-player:
+    if: inputs.test_player
+    runs-on: macos-15-intel
+    timeout-minutes: 40
+    env:
+      TVBOX_INCLUDE_LOCAL_CONFIG: '0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Prepare iOS test project
+        run: |
+          brew list xcodegen || brew install xcodegen
+          xcodegen generate
+      - name: Run player tests
+        run: |
+          device=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          devices = json.load(sys.stdin)["devices"]
+          print(next(d["udid"] for runtime, group in sorted(devices.items(), reverse=True)
+                     if ".iOS-" in runtime for d in group if d["name"].startswith("iPhone")))
+          ')
+          xcodebuild test -project tvbox.xcodeproj -scheme tvbox \
+            -derivedDataPath build/DerivedData -destination "platform=iOS Simulator,id=$device" \
+            -parallel-testing-enabled NO \
+            -only-testing:tvbox-Tests/PlayerFullScreenStateTests \
+            -only-testing:tvbox-Tests/DetailLandscapePlayerLayoutTests \
+            -only-testing:tvbox-Tests/PlayerGestureLayerZoomClampingTests
+
   build:
     runs-on: macos-15-intel
     timeout-minutes: 60
@@ -15,11 +49,9 @@ jobs:
       TVBOX_INCLUDE_LOCAL_CONFIG: '0'
 
     steps:
-      - name: Checkout TVBox 1.3.0
+      - name: Checkout selected TVBox revision
         uses: actions/checkout@v7
         with:
-          repository: shareu007/tvbox-Swift-macOS
-          ref: v1.3.0
           persist-credentials: false
 
       - name: Setup Xcode
