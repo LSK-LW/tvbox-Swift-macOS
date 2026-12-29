@@ -7,12 +7,8 @@ on:
         description: Build the unsigned iOS device package
         type: boolean
         default: true
-      intel_simulator:
-        description: Use Intel for local player tests with the Node gateway disabled
-        type: boolean
-        default: false
       test_player:
-        description: Run iOS player regression tests on a simulator
+        description: Run offline iOS player tests on the Intel simulator (Node gateway disabled)
         type: boolean
         default: false
 
@@ -23,7 +19,7 @@ jobs:
   test-player:
     if: inputs.test_player
     # NodeMobile ships an arm64 simulator slice only.
-    runs-on: ${{ inputs.intel_simulator && 'macos-15-intel' || 'macos-15' }}
+    runs-on: macos-15-intel
     timeout-minutes: 40
     env:
       TVBOX_INCLUDE_LOCAL_CONFIG: '0'
@@ -32,7 +28,6 @@ jobs:
         with:
           persist-credentials: false
       - name: Use offline-only test host on Intel
-        if: inputs.intel_simulator
         run: |
           # Only this test job uses a stand-in for the unrelated Node gateway.
           cd Vendor/MobileNodeRuntime
@@ -53,11 +48,6 @@ jobs:
           + (BOOL)requestListenerRebind { return NO; }
           @end
           OBJC
-      - name: Prepare iOS test project
-        if: '!inputs.intel_simulator'
-        run: |
-          brew list xcodegen || brew install xcodegen
-          xcodegen generate
       - name: Run player tests
         run: |
           device=$(xcrun simctl list devices available -j | python3 -c '
