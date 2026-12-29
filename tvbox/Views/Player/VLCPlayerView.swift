@@ -82,6 +82,7 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
     private var pendingSeekSeconds: Double?
     #if os(iOS)
     private var requestedSeek: (seconds: Double, deadline: TimeInterval)?
+    private var pauseRequested = false
     #endif
     private var isLive = false
     private var isInBufferingState = false
@@ -191,6 +192,9 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
             self.onPlaybackEnded = onPlaybackEnded
             self.onPlaybackFailed = onPlaybackFailed
             self.isLive = isLive
+            #if os(iOS)
+            if progressTimer == nil { startProgressTimer() }
+            #endif
             applyPlaybackRate()
             applyVolume()
             refreshPlaybackFlags()
@@ -207,6 +211,9 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         self.onPlaybackEnded = onPlaybackEnded
         self.onPlaybackFailed = onPlaybackFailed
         self.isLive = isLive
+        #if os(iOS)
+        pauseRequested = false
+        #endif
         pendingSeekSeconds = !isLive && startPosition.isFinite && startPosition > 0 ? startPosition : nil
         setPlaybackStatus(preparing: true, playing: false)
         resetProgressState()
@@ -403,15 +410,51 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         if subtitles.selectedTrackID != selected { subtitles.selectedTrackID = selected }
     }
 
+    #if os(iOS)
+    func pauseForInactivity() {
+        guard !pauseRequested, let player = _mediaPlayer, player.media != nil else { return }
+        pauseRequested = true
+        cancelScheduledRebinds()
+        cancelBufferingFallbackTimer()
+        cancelDelayedPreparingIndicator()
+        cancelPendingVodBufferingConfirmation()
+        if player.isPlaying { player.pause() }
+        setPlaybackStatus(preparing: false, playing: false)
+    }
+
+    func suspendForNavigation() {
+        pauseForInactivity()
+        stopProgressTimer()
+        // 页面离开后旧回调不能切集或写入别的播放记录。重挂载时 play() 会重新绑定。
+        onProgressChanged = nil
+        onPlaybackEnded = nil
+        onPlaybackFailed = nil
+    }
+    #endif
+
     func togglePlayback() {
+        #if os(iOS)
+        if isPlaying && !pauseRequested {
+            pauseForInactivity()
+            return
+        }
+        pauseRequested = false
+        mediaPlayer.play()
+        // 部分 VLC 解码器在暂停时仅更新画面，恢复时再提交最后一次跳转。
+        if let request = requestedSeek {
+            seek(to: request.seconds)
+        }
+        applyPlaybackRate()
+        #else
         if isPlaying {
             mediaPlayer.pause()
         } else {
             mediaPlayer.play()
             applyPlaybackRate()
         }
+        #endif
     }
-    
+
     func setPlaybackRate(_ rate: Float) {
         let normalized = Self.normalizedPlaybackRate(from: rate)
         playbackRate = normalized
@@ -575,6 +618,7 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
     private func resumePlaybackAfterDrawableRebindIfNeeded() {
         guard mediaPlayer.media != nil else { return }
         #if os(iOS)
+        guard !pauseRequested else { return }
         // 点播切换画面容器不应取消用户暂停，也不能自动重播已结束的剧集。
         if !isLive, [.paused, .ended, .error, .stopped].contains(mediaPlayer.state) { return }
         #endif
@@ -662,6 +706,14 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
     }
     
     private func handlePlayerStateChanged() {
+        #if os(iOS)
+        guard let player = _mediaPlayer else { return }
+        // 在打开或缓冲期间离开页面，迟到的 playing 事件也必须服从暂停请求。
+        if pauseRequested {
+            if player.isPlaying { player.pause() }
+            return
+        }
+        #endif
         switch mediaPlayer.state {
         case .opening, .buffering:
             handleBufferingState()
@@ -728,24 +780,29 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         guard !isLive else { return }
         let current = currentSeconds()
         guard current.isFinite, current >= 0 else { return }
-        
+
         #if os(iOS)
         // VLC 设置 time 后会短暂返回旧位置。只把实际到达的进度交给历史记录。
-        if pendingSeekSeconds != nil, mediaPlayer.isPlaying { applyPendingSeekIfNeeded() }
-        guard pendingSeekSeconds == nil else { return }
+        if pendingSeekSeconds != nil {
+            if mediaPlayer.isPlaying { applyPendingSeekIfNeeded() }
+            return
+        }
         let confirmingSeek = requestedSeek != nil
         if let request = requestedSeek {
-            guard abs(current - request.seconds) <= 1.25 ||
-                    ProcessInfo.processInfo.systemUptime >= request.deadline else { return }
+            // VLC 暂停时可能一直返回跳转前的 time，不能用超时把显示拉回旧时间。
+            guard (current >= request.seconds && current - request.seconds <= 1.5) ||
+                    (!pauseRequested && mediaPlayer.isPlaying &&
+                     ProcessInfo.processInfo.systemUptime >= request.deadline) else { return }
             requestedSeek = nil
         }
+        let sampledTime = current
         #else
         let confirmingSeek = false
+        let sampledTime = (current / progressPublishThreshold).rounded() * progressPublishThreshold
         #endif
-        let roundedCurrent = (current / progressPublishThreshold).rounded() * progressPublishThreshold
-        let didUpdateCurrent = confirmingSeek || abs(roundedCurrent - currentTimeSeconds) >= progressPublishThreshold
+        let didUpdateCurrent = confirmingSeek || abs(sampledTime - currentTimeSeconds) >= progressPublishThreshold
         if didUpdateCurrent {
-            currentTimeSeconds = roundedCurrent
+            currentTimeSeconds = sampledTime
         }
         
         var didUpdateDuration = false
@@ -761,6 +818,9 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
     }
     
     private func refreshPlaybackFlags() {
+        #if os(iOS)
+        guard !pauseRequested else { return }
+        #endif
         // 部分直播源会长时间停留在 buffering/opening 回调，但实际已开始渲染。
         // 使用底层 isPlaying 兜底，避免“永远加载中”。
         if mediaPlayer.isPlaying {
@@ -847,6 +907,9 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
     }
 
     private func attemptSoftDecodeFallbackIfNeeded() {
+        #if os(iOS)
+        guard !pauseRequested else { return }
+        #endif
         cancelBufferingFallbackTimer()
         guard !hasAttemptedSoftDecodeFallback else { return }
         guard decodeMode != .software else { return }
@@ -1062,6 +1125,9 @@ private struct VLCVodPlayerContent: View {
     @State private var osdOpacity: Double = 0
     @State private var osdTimer: Timer?
     @State private var startPlaybackTask: Task<Void, Never>?
+    #if os(iOS)
+    @Environment(\.scenePhase) private var scenePhase
+    #endif
     #if os(macOS)
     @State private var sleepPreventionOwner = UUID()
     #endif
@@ -1182,6 +1248,11 @@ private struct VLCVodPlayerContent: View {
             startPlayback()
             wakeUpControls()
         }
+        #if os(iOS)
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { controller.pauseForInactivity() }
+        }
+        #endif
         .onChange(of: headers) { _, _ in
             startPlayback()
             wakeUpControls()
@@ -1288,6 +1359,9 @@ private struct VLCVodPlayerContent: View {
                 onPlaybackEnded: onPlaybackEnded,
                 onPlaybackFailed: nil
             )
+            #if os(iOS)
+            if scenePhase == .background { controller.pauseForInactivity() }
+            #endif
         }
     }
     
@@ -1663,6 +1737,11 @@ struct VLCLivePlayerView: View {
     var onPlaybackFailed: (() -> Void)? = nil
     var onToggleFullScreen: (() -> Void)? = nil
     @StateObject private var controller = VLCPlayerController()
+    #if os(iOS)
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.playbackTabActive) private var tabActive
+    @State private var restartLive = false
+    #endif
     private var volumeStep: Int { 10 }
     
     @State private var osdIcon: String?
@@ -1752,6 +1831,18 @@ struct VLCLivePlayerView: View {
             startPlayback()
             wakeUpControls()
         }
+        #if os(iOS)
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background {
+                restartLive = tabActive && (controller.isPlaying || controller.isPreparing)
+                // 部分直播流不支持暂停，切断直播连接以免后台继续播放。
+                if restartLive { controller.stop() }
+            } else if phase == .active, restartLive {
+                restartLive = false
+                if tabActive { startPlayback() }
+            }
+        }
+        #endif
         .onChange(of: activityToken) { _, _ in
             wakeUpControls()
         }
@@ -1826,6 +1917,9 @@ struct VLCLivePlayerView: View {
     }
     
     private func startPlayback() {
+        #if os(iOS)
+        guard tabActive, scenePhase != .background else { return }
+        #endif
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed) ?? trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed).flatMap({ URL(string: $0) }) else {
             onPlaybackFailed?()
@@ -2227,6 +2321,7 @@ private final class IOSKeyCaptureView: UIView {
 
 final class VLCPlayerController: ObservableObject {
     var isActuallyPlaying: Bool { false }
+    func suspendForNavigation() {}
     func stop() {}
 }
 

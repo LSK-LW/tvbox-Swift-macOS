@@ -251,6 +251,9 @@ final class PlayerFullScreenPlaybackTests: XCTestCase {
         XCTAssertEqual(seeker.pendingTarget(for: player), 6)
         try await waitUntil { seeker.pendingTarget(for: player) == nil }
         XCTAssertEqual(completions, 1)
+        XCTAssertEqual(seeker.displayedTarget(for: player, sample: 0), 6)
+        XCTAssertEqual(seeker.displayedTarget(for: player, sample: 5.98), 6)
+        XCTAssertNil(seeker.displayedTarget(for: player, sample: 6))
         XCTAssertEqual(player.currentTime().seconds, 6, accuracy: 0.15)
         seeker.seek(player, by: 60) {}
         XCTAssertEqual(try XCTUnwrap(seeker.pendingTarget(for: player)), 12, accuracy: 0.15)
@@ -260,6 +263,88 @@ final class PlayerFullScreenPlaybackTests: XCTestCase {
         try await waitUntil { seeker.pendingTarget(for: player) == nil }
         XCTAssertEqual(player.currentTime().seconds, 2.5, accuracy: 0.15)
         XCTAssertEqual(player.rate, 0)
+    }
+
+    func testOfflineResumeIsScopedToDownloadAndAllowsRewinding() {
+        let manager = OfflineDownloadManager.shared
+        let first = UUID(), second = UUID()
+        defer {
+            manager.rememberPosition(0, for: first)
+            manager.rememberPosition(0, for: second)
+        }
+        manager.rememberPosition(70, for: first)
+        manager.rememberPosition(33, for: second)
+        manager.rememberPosition(15, for: first)
+        manager.rememberPosition(.nan, for: first)
+        XCTAssertEqual(manager.playbackPosition(for: first), 15)
+        XCTAssertEqual(manager.playbackPosition(for: second), 33)
+        manager.rememberPosition(0, for: first)
+        XCTAssertEqual(manager.playbackPosition(for: first), 0)
+    }
+
+    @MainActor
+    private final class Tabs: ObservableObject {
+        @Published var profile = true
+        let home = SystemPlayerSessionController()
+        let offline = SystemPlayerSessionController()
+    }
+
+    private struct TabHost: View {
+        @ObservedObject var tabs: Tabs
+        let url: URL
+
+        var body: some View {
+            ZStack {
+                PlayerView(urlString: url.absoluteString, systemController: tabs.offline)
+                    .environment(\.playbackTabActive, tabs.profile)
+                PlayerView(urlString: url.absoluteString, systemController: tabs.home)
+                    .environment(\.playbackTabActive, !tabs.profile)
+            }
+        }
+    }
+
+    func testSwitchingTabsKeepsBothMediaItemsPausedAtIndependentPositions() async throws {
+        let defaults = UserDefaults.standard
+        let previous = defaults.object(forKey: HawkConfig.PLAY_TYPE_VOD)
+        defaults.set(PlayerEngine.system.rawValue, forKey: HawkConfig.PLAY_TYPE_VOD)
+        defer { defaults.set(previous, forKey: HawkConfig.PLAY_TYPE_VOD) }
+        let tabs = Tabs()
+        let window = try makeWindow()
+        window.rootViewController = UIHostingController(rootView: TabHost(tabs: tabs, url: try fixture()))
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            tabs.home.stop()
+            tabs.offline.stop()
+        }
+        try await waitUntil { tabs.offline.isActuallyPlaying }
+        let offline = try XCTUnwrap(tabs.offline.playerForTesting)
+        let offlineItem = try XCTUnwrap(offline.currentItem)
+        XCTAssertNil(tabs.home.playerForTesting)
+        tabs.profile = false
+        try await waitUntil { offline.rate == 0 && tabs.home.isActuallyPlaying }
+        let home = try XCTUnwrap(tabs.home.playerForTesting)
+        let homeItem = try XCTUnwrap(home.currentItem)
+        let offlineTime = offline.currentTime().seconds
+        tabs.home.pauseForInactivity()
+        XCTAssertEqual(home.rate, 0)
+        tabs.home.seeker.seek(home, to: 5) {}
+        try await waitUntil { tabs.home.seeker.pendingTarget(for: home) == nil }
+        home.play()
+        try await waitUntil { tabs.home.isActuallyPlaying }
+        tabs.profile = true
+        try await waitUntil { home.rate == 0 }
+        let homeTime = home.currentTime().seconds
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertTrue(tabs.offline.playerForTesting?.currentItem === offlineItem)
+        XCTAssertEqual(offline.currentTime().seconds, offlineTime, accuracy: 0.2)
+        XCTAssertEqual(offline.rate, 0)
+        tabs.profile = false
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertTrue(tabs.home.playerForTesting?.currentItem === homeItem)
+        XCTAssertEqual(home.currentTime().seconds, homeTime, accuracy: 0.2)
+        XCTAssertEqual(home.rate, 0)
     }
 
     func testRewindCanMoveBeforeSavedResumePosition() {
@@ -337,8 +422,14 @@ final class PlayerFullScreenPlaybackTests: XCTestCase {
         controller.seek(by: 5)
         controller.seek(by: -1)
         XCTAssertEqual(controller.currentTimeSeconds, 6, accuracy: 0.1)
-        try await waitUntil { abs(Double(controller.mediaPlayer.time.intValue) / 1000 - 6) < 1 }
+        // 暂停时 VLC 的底层时钟可能停在旧值，检查显示值跨过原有的 3 秒超时仍稳定。
+        try await Task.sleep(for: .milliseconds(3300))
+        XCTAssertEqual(controller.currentTimeSeconds, 6, accuracy: 0.1)
         XCTAssertEqual(controller.mediaPlayer.state, .paused)
+        controller.togglePlayback()
+        try await waitUntil { abs(Double(controller.mediaPlayer.time.intValue) / 1000 - 6) < 1 }
+        controller.suspendForNavigation()
+        try await waitUntil { controller.mediaPlayer.state == .paused }
     }
     #endif
 
