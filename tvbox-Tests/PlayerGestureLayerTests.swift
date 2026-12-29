@@ -239,6 +239,37 @@ final class PlayerFullScreenPlaybackTests: XCTestCase {
         }
     }
 
+    func testRapidRelativeSeeksAndScrubbingUseLastTargetWhilePaused() async throws {
+        let player = AVPlayer(url: try fixture())
+        defer { player.replaceCurrentItem(with: nil) }
+        try await waitUntil { player.currentItem?.status == .readyToPlay }
+        let seeker = SystemPlayerSeeker()
+        var completions = 0
+        seeker.seek(player, to: 3) { completions += 1 }
+        seeker.seek(player, by: 5) { completions += 1 }
+        seeker.seek(player, by: -2) { completions += 1 }
+        XCTAssertEqual(seeker.pendingTarget(for: player), 6)
+        try await waitUntil { seeker.pendingTarget(for: player) == nil }
+        XCTAssertEqual(completions, 1)
+        XCTAssertEqual(player.currentTime().seconds, 6, accuracy: 0.15)
+        seeker.seek(player, by: 60) {}
+        XCTAssertEqual(try XCTUnwrap(seeker.pendingTarget(for: player)), 12, accuracy: 0.15)
+        seeker.seek(player, by: -60) {}
+        XCTAssertEqual(seeker.pendingTarget(for: player), 0)
+        seeker.seek(player, to: 2.5) {}
+        try await waitUntil { seeker.pendingTarget(for: player) == nil }
+        XCTAssertEqual(player.currentTime().seconds, 2.5, accuracy: 0.15)
+        XCTAssertEqual(player.rate, 0)
+    }
+
+    func testRewindCanMoveBeforeSavedResumePosition() {
+        let detail = DetailViewModel()
+        detail.updatePlaybackProgress(seconds: 150)
+        detail.commitPlaybackProgressSnapshot()
+        detail.updatePlaybackProgress(seconds: 40)
+        XCTAssertEqual(detail.currentPlaybackSeconds(), 40)
+    }
+
     func testPresentedPlayerKeepsSamePausedItemAcrossTwoFullScreenCycles() async throws {
         let presentation = Presentation()
         let session = SystemPlayerSessionController()
@@ -301,6 +332,12 @@ final class PlayerFullScreenPlaybackTests: XCTestCase {
         controller.detachDrawable(from: small)
         try await Task.sleep(for: .milliseconds(600))
         XCTAssertTrue(drawable.superview === large)
+        XCTAssertEqual(controller.mediaPlayer.state, .paused)
+        controller.seek(to: 2)
+        controller.seek(by: 5)
+        controller.seek(by: -1)
+        XCTAssertEqual(controller.currentTimeSeconds, 6, accuracy: 0.1)
+        try await waitUntil { abs(Double(controller.mediaPlayer.time.intValue) / 1000 - 6) < 1 }
         XCTAssertEqual(controller.mediaPlayer.state, .paused)
     }
     #endif

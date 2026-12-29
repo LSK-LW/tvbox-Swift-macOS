@@ -14,7 +14,7 @@ permissions:
 jobs:
   test-player:
     if: inputs.test_player
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 40
     env:
       TVBOX_INCLUDE_LOCAL_CONFIG: '0'

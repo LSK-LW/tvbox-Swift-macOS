@@ -80,6 +80,9 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
     
     private var progressTimer: Timer?
     private var pendingSeekSeconds: Double?
+    #if os(iOS)
+    private var requestedSeek: (seconds: Double, deadline: TimeInterval)?
+    #endif
     private var isLive = false
     private var isInBufferingState = false
     private var pendingVodBufferingConfirmWorkItem: DispatchWorkItem?
@@ -204,7 +207,7 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         self.onPlaybackEnded = onPlaybackEnded
         self.onPlaybackFailed = onPlaybackFailed
         self.isLive = isLive
-        pendingSeekSeconds = isLive ? nil : max(startPosition, 0)
+        pendingSeekSeconds = !isLive && startPosition.isFinite && startPosition > 0 ? startPosition : nil
         setPlaybackStatus(preparing: true, playing: false)
         resetProgressState()
         
@@ -615,7 +618,12 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
     
     func seek(by offset: Double) {
         guard !isLive else { return }
+        #if os(iOS)
+        let base = requestedSeek?.seconds ?? pendingSeekSeconds ?? currentSeconds()
+        var target = max(base + offset, 0)
+        #else
         var target = max(currentTimeSeconds + offset, 0)
+        #endif
         if hasValidDuration {
             target = min(target, durationSeconds)
         }
@@ -623,11 +631,24 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
     }
     
     func seek(to seconds: Double) {
-        guard !isLive else { return }
+        guard !isLive, seconds.isFinite else { return }
         let maxSeconds = min(durationSeconds > 0 ? durationSeconds : Double(Int32.max) / 1000.0, Double(Int32.max) / 1000.0)
         let value = max(0, min(seconds, maxSeconds))
-        mediaPlayer.time = VLCTime(int: Int32(value * 1000.0))
+        #if os(iOS)
+        // 新操作覆盖尚未执行的续播。打开媒体时由首次 playing 回调提交最后的目标。
+        currentTimeSeconds = value
+        if mediaPlayer.state == .opening {
+            requestedSeek = nil
+            pendingSeekSeconds = value
+            return
+        }
+        pendingSeekSeconds = nil
+        requestedSeek = (value, ProcessInfo.processInfo.systemUptime + 3)
+        #endif
+        mediaPlayer.time = VLCTime(int: Int32((value * 1000.0).rounded()))
+        #if os(macOS)
         emitProgress()
+        #endif
     }
     
     nonisolated func mediaPlayerStateChanged(_ aNotification: Notification) {
@@ -696,9 +717,9 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
     }
     
     private func applyPendingSeekIfNeeded() {
-        guard let pendingSeekSeconds, pendingSeekSeconds > 0 else { return }
-        seek(to: pendingSeekSeconds)
+        guard let pendingSeekSeconds else { return }
         self.pendingSeekSeconds = nil
+        seek(to: pendingSeekSeconds)
     }
     
     private func emitProgress() {
@@ -708,8 +729,21 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         let current = currentSeconds()
         guard current.isFinite, current >= 0 else { return }
         
+        #if os(iOS)
+        // VLC 设置 time 后会短暂返回旧位置。只把实际到达的进度交给历史记录。
+        if pendingSeekSeconds != nil, mediaPlayer.isPlaying { applyPendingSeekIfNeeded() }
+        guard pendingSeekSeconds == nil else { return }
+        let confirmingSeek = requestedSeek != nil
+        if let request = requestedSeek {
+            guard abs(current - request.seconds) <= 1.25 ||
+                    ProcessInfo.processInfo.systemUptime >= request.deadline else { return }
+            requestedSeek = nil
+        }
+        #else
+        let confirmingSeek = false
+        #endif
         let roundedCurrent = (current / progressPublishThreshold).rounded() * progressPublishThreshold
-        let didUpdateCurrent = abs(roundedCurrent - currentTimeSeconds) >= progressPublishThreshold
+        let didUpdateCurrent = confirmingSeek || abs(roundedCurrent - currentTimeSeconds) >= progressPublishThreshold
         if didUpdateCurrent {
             currentTimeSeconds = roundedCurrent
         }
@@ -950,6 +984,9 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
     }
     
     private func resetProgressState() {
+        #if os(iOS)
+        requestedSeek = nil
+        #endif
         if currentTimeSeconds != 0 {
             currentTimeSeconds = 0
         }
@@ -984,8 +1021,37 @@ struct VLCVodPlayerView: View {
     var onPlayNext: (() -> Void)? = nil
     var sharedController: VLCPlayerController? = nil
     @StateObject private var ownedController = VLCPlayerController()
+
+    var body: some View {
+        VLCVodPlayerContent(
+            controller: sharedController ?? ownedController, stopOnDisappear: sharedController == nil,
+            urlString: urlString, headers: headers, sourceSubtitles: sourceSubtitles, startPosition: startPosition,
+            onProgressChanged: onProgressChanged, onPlaybackEnded: onPlaybackEnded,
+            onToggleFullScreen: onToggleFullScreen, isFullScreen: isFullScreen,
+            canPlayNext: canPlayNext, onPlayNext: onPlayNext
+        )
+    }
+}
+
+/// 全屏和内联都直接观察正在播放的控制器，避免进度条一直显示旧的时间或时长。
+private struct VLCVodPlayerContent: View {
+    @ObservedObject var controller: VLCPlayerController
+    let stopOnDisappear: Bool
+    let urlString: String
+    let headers: [String: String]
+    let sourceSubtitles: [SourceSubtitle]
+    let startPosition: Double
+    let onProgressChanged: ((Double, Double?) -> Void)?
+    let onPlaybackEnded: (() -> Void)?
+    let onToggleFullScreen: (() -> Void)?
+    let isFullScreen: Bool
+    let canPlayNext: Bool
+    let onPlayNext: (() -> Void)?
+
     @State private var isDraggingProgress = false
+    #if os(macOS)
     @State private var draggingSeconds: Double = 0
+    #endif
     @State private var videoZoomScale: CGFloat = 1.0
     @State private var rateBeforeFastForward: Float?
     @State private var showSubtitleImporter = false
@@ -999,10 +1065,6 @@ struct VLCVodPlayerView: View {
     #if os(macOS)
     @State private var sleepPreventionOwner = UUID()
     #endif
-    
-    private var controller: VLCPlayerController {
-        sharedController ?? ownedController
-    }
     
     var body: some View {
         ZStack {
@@ -1043,7 +1105,7 @@ struct VLCVodPlayerView: View {
         #if os(iOS)
         .overlay {
             PlayerGestureLayer(
-                onSeek: { offset in controller.seek(by: offset) },
+                onSeek: { target in controller.seek(to: target) },
                 onTogglePlayPause: { togglePlaybackWithOSD() },
                 onToggleControls: { toggleControlsVisibility() },
                 onZoomChanged: { scale in
@@ -1127,12 +1189,12 @@ struct VLCVodPlayerView: View {
         .onChange(of: sourceSubtitles) { _, newValue in
             controller.setSourceSubtitles(newValue)
         }
+        #if os(macOS)
         .onChange(of: controller.currentTimeSeconds) { _, newValue in
             if !isDraggingProgress {
                 draggingSeconds = newValue
             }
         }
-        #if os(macOS)
         .onChange(of: controller.isPlaying) { _, playing in
             PlaybackSleepPreventer.shared.setPlaybackActive(playing, owner: sleepPreventionOwner)
         }
@@ -1143,7 +1205,7 @@ struct VLCVodPlayerView: View {
             #endif
             startPlaybackTask?.cancel()
             startPlaybackTask = nil
-            if sharedController == nil {
+            if stopOnDisappear {
                 controller.stop()
             }
             controlsTimer?.invalidate()
@@ -1176,6 +1238,7 @@ struct VLCVodPlayerView: View {
     private func wakeUpControls() {
         withAnimation { showControls = true }
         controlsTimer?.invalidate()
+        guard !isDraggingProgress else { return }
         controlsTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: false) { _ in
             withAnimation(.easeOut(duration: 0.5)) {
                 showControls = false
@@ -1207,7 +1270,9 @@ struct VLCVodPlayerView: View {
             return
         }
         let targetStartPosition = max(startPosition, 0)
+        #if os(macOS)
         draggingSeconds = targetStartPosition
+        #endif
         startPlaybackTask?.cancel()
         startPlaybackTask = Task { @MainActor in
             // 先让出一个主线程周期，避免点击瞬间布局与播放器初始化竞争。
@@ -1246,6 +1311,7 @@ struct VLCVodPlayerView: View {
 
     private var volumeStep: Int { 10 }
     
+    #if os(macOS)
     private var progressUpperBound: Double {
         max(controller.durationSeconds, max(controller.currentTimeSeconds, 1))
     }
@@ -1258,6 +1324,8 @@ struct VLCVodPlayerView: View {
         controller.hasValidDuration ? controller.durationSeconds.durationString : "--:--"
     }
     
+    #endif
+
     private func playbackControls(containerWidth: CGFloat) -> some View {
         #if os(iOS)
         let controlWidth = containerWidth * 1.0
@@ -1268,41 +1336,11 @@ struct VLCVodPlayerView: View {
         return VStack(spacing: 0) {
             #if os(iOS)
             // iOS: 紧凑单行布局 — 进度条在上，按钮在下紧贴
-            HStack(spacing: 8) {
-                Text(currentDisplaySeconds.durationString)
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.8))
-                    .lineLimit(1)
-                
-                Slider(
-                    value: Binding(
-                        get: { isDraggingProgress ? draggingSeconds : controller.currentTimeSeconds },
-                        set: { 
-                            draggingSeconds = $0
-                            wakeUpControls()
-                        }
-                    ),
-                    in: 0...progressUpperBound,
-                    onEditingChanged: { editing in
-                        isDraggingProgress = editing
-                        wakeUpControls()
-                        if !editing {
-                            controller.seek(to: draggingSeconds)
-                        }
-                    }
-                )
-                .accentColor(.white)
-                .disabled(!controller.hasValidDuration)
-                
-                Text(totalDisplayText)
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.5))
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 12)
-            .padding(.top, 8)
-            .padding(.bottom, 4)
-            
+            PlayerProgressBar(current: controller.currentTimeSeconds, duration: controller.durationSeconds,
+                              editing: $isDraggingProgress, wakeUpControls: wakeUpControls,
+                              seek: { controller.seek(to: $0) })
+                .id(urlString)
+
             // 控制按钮行 — 紧凑排列
             HStack(spacing: 0) {
                 // 左：倍速
