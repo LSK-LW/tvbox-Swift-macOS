@@ -7,6 +7,10 @@ on:
         description: Build the unsigned iOS device package
         type: boolean
         default: true
+      intel_simulator:
+        description: Use Intel for local player tests with the Node gateway disabled
+        type: boolean
+        default: false
       test_player:
         description: Run iOS player regression tests on a simulator
         type: boolean
@@ -19,7 +23,7 @@ jobs:
   test-player:
     if: inputs.test_player
     # NodeMobile ships an arm64 simulator slice only.
-    runs-on: macos-15
+    runs-on: ${{ inputs.intel_simulator && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 40
     env:
       TVBOX_INCLUDE_LOCAL_CONFIG: '0'
@@ -27,7 +31,30 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Use offline-only test host on Intel
+        if: inputs.intel_simulator
+        run: |
+          # Only this test job uses a stand-in for the unrelated Node gateway.
+          cd Vendor/MobileNodeRuntime
+          grep -Fq 'dependencies: ["NodeMobile"]' Package.swift
+          sed -i '' 's/dependencies: \["NodeMobile"\]/dependencies: []/' Package.swift
+          cat > Sources/TVBoxNodeRuntime/TVBoxNodeRuntime.m <<'OBJC'
+          #import "TVBoxNodeRuntime.h"
+          #if !TARGET_OS_SIMULATOR
+          #error This offline test host is only for the simulator
+          #endif
+          @implementation TVBoxNodeRuntime
+          + (void)startWithScript:(NSString *)script assetsDirectory:(NSString *)assets
+                 runtimeDirectory:(NSString *)directory configuration:(NSString *)configuration {
+              [NSException raise:NSInternalInconsistencyException format:@"Unexpected Node startup in player tests"];
+          }
+          + (NSString *)listeningURL { return nil; }
+          + (NSString *)startupError { return @"Offline player tests"; }
+          + (BOOL)requestListenerRebind { return NO; }
+          @end
+          OBJC
       - name: Prepare iOS test project
+        if: '!inputs.intel_simulator'
         run: |
           brew list xcodegen || brew install xcodegen
           xcodegen generate
