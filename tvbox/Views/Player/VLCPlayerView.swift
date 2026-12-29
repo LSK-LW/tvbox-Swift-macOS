@@ -723,16 +723,18 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         }
         pendingSeekSeconds = nil
         requestedSeek = SeekRequest(seconds: value, startedAt: ProcessInfo.processInfo.systemUptime)
-        #endif
         setMediaTime(value)
-        #if os(macOS)
+        #else
+        mediaPlayer.time = VLCTime(int: Int32(value * 1000.0))
         emitProgress()
         #endif
     }
 
+    #if os(iOS)
     private func setMediaTime(_ seconds: Double) {
         mediaPlayer.time = VLCTime(int: Int32((seconds * 1000.0).rounded()))
     }
+    #endif
     
     nonisolated func mediaPlayerStateChanged(_ aNotification: Notification) {
         Task { @MainActor [weak self] in
@@ -848,11 +850,11 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
             if settling?.heldTime(for: current, now: now) != nil { return }
         }
         let sampledTime = current
-        #else
-        let confirmingSeek = false
-        let sampledTime = (current / progressPublishThreshold).rounded() * progressPublishThreshold
-        #endif
         let didUpdateCurrent = confirmingSeek || abs(sampledTime - currentTimeSeconds) >= progressPublishThreshold
+        #else
+        let sampledTime = (current / progressPublishThreshold).rounded() * progressPublishThreshold
+        let didUpdateCurrent = abs(sampledTime - currentTimeSeconds) >= progressPublishThreshold
+        #endif
         if didUpdateCurrent {
             currentTimeSeconds = sampledTime
         }
@@ -1124,6 +1126,8 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
     }
 }
 
+#if os(iOS)
+/// 内联与全屏切换时，iOS 需要观察当前共享的播放会话。
 struct VLCVodPlayerView: View {
     let urlString: String
     var headers: [String: String] = [:]
@@ -1149,20 +1153,31 @@ struct VLCVodPlayerView: View {
     }
 }
 
-/// 全屏和内联都直接观察正在播放的控制器，避免进度条一直显示旧的时间或时长。
-private struct VLCVodPlayerContent: View {
+#else
+// macOS 沿用单层视图，避免进度通知反复触发键盘焦点和输出视图更新。
+typealias VLCVodPlayerView = VLCVodPlayerContent
+#endif
+
+struct VLCVodPlayerContent: View {
+    #if os(iOS)
     @ObservedObject var controller: VLCPlayerController
     let stopOnDisappear: Bool
+    #endif
     let urlString: String
-    let headers: [String: String]
-    let sourceSubtitles: [SourceSubtitle]
-    let startPosition: Double
-    let onProgressChanged: ((Double, Double?) -> Void)?
-    let onPlaybackEnded: (() -> Void)?
-    let onToggleFullScreen: (() -> Void)?
-    let isFullScreen: Bool
-    let canPlayNext: Bool
-    let onPlayNext: (() -> Void)?
+    var headers: [String: String] = [:]
+    var sourceSubtitles: [SourceSubtitle] = []
+    var startPosition: Double = 0
+    var onProgressChanged: ((Double, Double?) -> Void)? = nil
+    var onPlaybackEnded: (() -> Void)? = nil
+    var onToggleFullScreen: (() -> Void)? = nil
+    var isFullScreen: Bool = false
+    var canPlayNext: Bool = false
+    var onPlayNext: (() -> Void)? = nil
+    #if os(macOS)
+    var sharedController: VLCPlayerController? = nil
+    @StateObject private var ownedController = VLCPlayerController()
+    private var controller: VLCPlayerController { sharedController ?? ownedController }
+    #endif
 
     @State private var isDraggingProgress = false
     #if os(macOS)
@@ -1329,9 +1344,11 @@ private struct VLCVodPlayerContent: View {
             #endif
             startPlaybackTask?.cancel()
             startPlaybackTask = nil
-            if stopOnDisappear {
-                controller.stop()
-            }
+            #if os(iOS)
+            if stopOnDisappear { controller.stop() }
+            #else
+            if sharedController == nil { controller.stop() }
+            #endif
             controlsTimer?.invalidate()
             osdTimer?.invalidate()
         }
@@ -2374,7 +2391,9 @@ private final class IOSKeyCaptureView: UIView {
 
 final class VLCPlayerController: ObservableObject {
     var isActuallyPlaying: Bool { false }
+    #if os(iOS)
     func suspendForNavigation() {}
+    #endif
     func stop() {}
 }
 

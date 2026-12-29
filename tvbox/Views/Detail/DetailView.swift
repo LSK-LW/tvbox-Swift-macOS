@@ -100,8 +100,6 @@ struct DetailView: View {
             #if os(iOS)
             // 全屏覆盖详情页时仍在使用同一组播放器，只有真正离开才停播。
             guard showsInlinePlayer else { return }
-            #else
-            showFullScreen = false
             #endif
             viewModel.commitPlaybackProgressSnapshot()
             persistHistoryIfNeeded(force: true)
@@ -110,6 +108,7 @@ struct DetailView: View {
             sharedSystemController.pauseForInactivity()
             sharedVLCController.suspendForNavigation()
             #else
+            showFullScreen = false
             sharedSystemController.stopIfNotInPictureInPicture()
             sharedVLCController.stop()
             sharedMPVController.stop()

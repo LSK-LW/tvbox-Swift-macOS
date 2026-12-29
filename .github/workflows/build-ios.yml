@@ -15,11 +15,38 @@ on:
         description: Run iOS player tests with local video fixtures
         type: boolean
         default: false
+      test_macos:
+        description: Also run macOS player regression tests with local fixtures
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
+  test-macos-player:
+    if: inputs.test_macos
+    runs-on: ${{ inputs.use_macos_26 && 'macos-26' || 'macos-15-intel' }}
+    timeout-minutes: 35
+    env:
+      TVBOX_INCLUDE_LOCAL_CONFIG: '0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Run macOS player tests
+        run: |
+          xcodebuild test -project tvbox.xcodeproj -scheme tvbox-macOS \
+            -configuration Debug -derivedDataPath build/DerivedData -destination 'platform=macOS' \
+            -parallel-testing-enabled NO \
+            -only-testing:tvbox-macOSTests/ResourceListViewModelTests/testRewindCanMoveBeforeSavedResumePosition \
+            -only-testing:tvbox-macOSTests/OfflineDownloadTests/testMacVLCReusesSharedPlayerWhenSwitchingViewsAndCanRewind \
+            -only-testing:tvbox-macOSTests/OfflineDownloadTests/testLocalHLSEngineFallbackPreservesNetworkAndExplicitPreferences \
+            -only-testing:tvbox-macOSTests/OfflineDownloadTests/testDownloadedRealMP4IsReadableOfflineWithEmbeddedSubtitles \
+            -only-testing:tvbox-macOSTests/SubtitleSelectionTests \
+            -only-testing:tvbox-macOSTests/PictureInPictureControllerTests \
+            -only-testing:tvbox-macOSTests/PlaybackSleepPreventerTests
+
   test-player:
     if: inputs.test_player
     # NodeMobile ships an arm64 simulator slice only.
@@ -64,6 +91,7 @@ jobs:
           xcodebuild test -project tvbox.xcodeproj -scheme tvbox \
             -derivedDataPath build/DerivedData -destination "platform=iOS Simulator,id=$device" \
             -parallel-testing-enabled NO \
+            -only-testing:tvbox-Tests/ResourceListViewModelTests/testRewindCanMoveBeforeSavedResumePosition \
             -only-testing:tvbox-Tests/PlayerFullScreenPlaybackTests \
             -only-testing:tvbox-Tests/PlayerFullScreenStateTests \
             -only-testing:tvbox-Tests/DetailLandscapePlayerLayoutTests \

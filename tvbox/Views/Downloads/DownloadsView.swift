@@ -93,7 +93,11 @@ struct DownloadsView: View {
             case .completed:
                 if let url = manager.localURL(for: item) {
                     NavigationLink {
+                        #if os(iOS)
                         OfflinePlaybackView(manager: manager, downloadID: item.id, url: url, title: "\(item.title) · \(item.episodeName)")
+                        #else
+                        OfflinePlaybackView(url: url, title: "\(item.title) · \(item.episodeName)")
+                        #endif
                     } label: { Label("播放", systemImage: "play.fill") }
                     .buttonStyle(.borderedProminent).tint(.orange)
                 } else {
@@ -119,8 +123,10 @@ struct DownloadsView: View {
 }
 
 private struct OfflinePlaybackView: View {
+    #if os(iOS)
     let manager: OfflineDownloadManager
     let downloadID: UUID
+    #endif
     let url: URL
     let title: String
     @StateObject private var system = SystemPlayerSessionController()
@@ -131,10 +137,12 @@ private struct OfflinePlaybackView: View {
     #endif
 
     var body: some View {
-        ZStack {
+        Group {
             #if os(iOS)
-            if fullScreen != .inline { Color.black }
-            else { player }
+            ZStack {
+                if fullScreen != .inline { Color.black }
+                else { player }
+            }
             #else
             player
             #endif

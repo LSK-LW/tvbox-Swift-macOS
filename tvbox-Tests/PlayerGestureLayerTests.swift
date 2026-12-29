@@ -407,14 +407,6 @@ final class PlayerFullScreenPlaybackTests: XCTestCase {
         XCTAssertEqual(home.rate, 0)
     }
 
-    func testRewindCanMoveBeforeSavedResumePosition() {
-        let detail = DetailViewModel()
-        detail.updatePlaybackProgress(seconds: 150)
-        detail.commitPlaybackProgressSnapshot()
-        detail.updatePlaybackProgress(seconds: 40)
-        XCTAssertEqual(detail.currentPlaybackSeconds(), 40)
-    }
-
     func testPresentedPlayerKeepsSamePausedItemAcrossTwoFullScreenCycles() async throws {
         let presentation = Presentation()
         let session = SystemPlayerSessionController()
