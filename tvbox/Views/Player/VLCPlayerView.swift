@@ -81,7 +81,38 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
     private var progressTimer: Timer?
     private var pendingSeekSeconds: Double?
     #if os(iOS)
-    private var requestedSeek: (seconds: Double, deadline: TimeInterval)?
+    struct SeekRequest {
+        enum Action { case wait, retry, publish }
+
+        let seconds: Double
+        let startedAt: TimeInterval
+        private var previousSample: Double?
+        private var didRetry = false
+
+        init(seconds: Double, startedAt: TimeInterval) {
+            self.seconds = seconds
+            self.startedAt = startedAt
+        }
+
+        mutating func observe(_ sample: Double, now: TimeInterval, paused: Bool) -> Action {
+            let elapsed = now - startedAt
+            let delta = sample - seconds
+            if delta >= 0 && delta <= 1.5 { return .publish }
+            // 暂停时解码器可能停留在旧时钟，恢复播放时再提交目标。
+            if paused { return .wait }
+            if elapsed >= 3 { return .publish }
+            defer { previousSample = sample }
+            // 旧画面仍在向前播放且明显偏离目标时，只补发一次，避免反复打断缓冲。
+            if !didRetry, elapsed >= 1, let previousSample, sample > previousSample,
+               delta < -1 || delta > elapsed * 2 + 1 {
+                didRetry = true
+                return .retry
+            }
+            return .wait
+        }
+    }
+
+    private var requestedSeek: SeekRequest?
     private var pauseRequested = false
     #endif
     private var isLive = false
@@ -681,18 +712,22 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         #if os(iOS)
         // 新操作覆盖尚未执行的续播。打开媒体时由首次 playing 回调提交最后的目标。
         currentTimeSeconds = value
-        if mediaPlayer.state == .opening {
+        if mediaPlayer.state == .opening && !mediaPlayer.isPlaying {
             requestedSeek = nil
             pendingSeekSeconds = value
             return
         }
         pendingSeekSeconds = nil
-        requestedSeek = (value, ProcessInfo.processInfo.systemUptime + 3)
+        requestedSeek = SeekRequest(seconds: value, startedAt: ProcessInfo.processInfo.systemUptime)
         #endif
-        mediaPlayer.time = VLCTime(int: Int32((value * 1000.0).rounded()))
+        setMediaTime(value)
         #if os(macOS)
         emitProgress()
         #endif
+    }
+
+    private func setMediaTime(_ seconds: Double) {
+        mediaPlayer.time = VLCTime(int: Int32((seconds * 1000.0).rounded()))
     }
     
     nonisolated func mediaPlayerStateChanged(_ aNotification: Notification) {
@@ -784,16 +819,23 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         #if os(iOS)
         // VLC 设置 time 后会短暂返回旧位置。只把实际到达的进度交给历史记录。
         if pendingSeekSeconds != nil {
-            if mediaPlayer.isPlaying { applyPendingSeekIfNeeded() }
+            if mediaPlayer.isPlaying || mediaPlayer.state == .playing {
+                applyPendingSeekIfNeeded()
+            }
             return
         }
         let confirmingSeek = requestedSeek != nil
-        if let request = requestedSeek {
-            // VLC 暂停时可能一直返回跳转前的 time，不能用超时把显示拉回旧时间。
-            guard (current >= request.seconds && current - request.seconds <= 1.5) ||
-                    (!pauseRequested && mediaPlayer.isPlaying &&
-                     ProcessInfo.processInfo.systemUptime >= request.deadline) else { return }
-            requestedSeek = nil
+        if var request = requestedSeek {
+            let action = request.observe(current, now: ProcessInfo.processInfo.systemUptime,
+                                         paused: pauseRequested)
+            switch action {
+            case .wait, .retry:
+                requestedSeek = request
+                if action == .retry { setMediaTime(request.seconds) }
+                return
+            case .publish:
+                requestedSeek = nil
+            }
         }
         let sampledTime = current
         #else

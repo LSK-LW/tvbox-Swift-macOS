@@ -239,6 +239,39 @@ final class PlayerFullScreenPlaybackTests: XCTestCase {
         }
     }
 
+    func testProgressBarUsesReleasePositionAndClampsBothEnds() {
+        XCTAssertEqual(PlayerProgressBar.target(at: -10, width: 136, duration: 12), 0)
+        XCTAssertEqual(PlayerProgressBar.target(at: 68, width: 136, duration: 12), 6)
+        XCTAssertEqual(PlayerProgressBar.target(at: 150, width: 136, duration: 12), 12)
+        XCTAssertNil(PlayerProgressBar.target(at: 50, width: 0, duration: 12))
+        XCTAssertNil(PlayerProgressBar.target(at: 50, width: 136, duration: .nan))
+    }
+
+    func testRapidScrubsWhilePlayingReachSecondTargetAndKeepAdvancing() async throws {
+        let player = AVPlayer(url: try fixture())
+        defer {
+            player.pause()
+            player.replaceCurrentItem(with: nil)
+        }
+        player.play()
+        try await waitUntil { player.timeControlStatus == .playing }
+        let seeker = SystemPlayerSeeker()
+        var completed: [Double] = []
+        for x in [CGFloat(88), CGFloat(28)] {
+            let target = try XCTUnwrap(PlayerProgressBar.target(at: x, width: 136, duration: 12))
+            seeker.seek(player, to: target) { completed.append(target) }
+        }
+        XCTAssertEqual(seeker.pendingTarget(for: player), 2)
+        try await waitUntil { seeker.pendingTarget(for: player) == nil }
+        XCTAssertEqual(completed, [2])
+        let landed = player.currentTime().seconds
+        XCTAssertEqual(landed, 2, accuracy: 0.5)
+        try await waitUntil { player.currentTime().seconds > landed + 0.6 }
+        let current = player.currentTime().seconds
+        XCTAssertLessThan(current, 5)
+        XCTAssertNil(seeker.displayedTarget(for: player, sample: current))
+    }
+
     func testRapidRelativeSeeksAndScrubbingUseLastTargetWhilePaused() async throws {
         let player = AVPlayer(url: try fixture())
         defer { player.replaceCurrentItem(with: nil) }
@@ -389,6 +422,48 @@ final class PlayerFullScreenPlaybackTests: XCTestCase {
     }
 
     #if canImport(VLCKitSPM)
+    func testVLCSeekRetriesOnlyOnceThenReleasesTheDisplayedTime() {
+        var request = VLCPlayerController.SeekRequest(seconds: 60, startedAt: 10)
+        XCTAssertEqual(request.observe(5, now: 10.5, paused: false), .wait)
+        XCTAssertEqual(request.observe(5.5, now: 11, paused: false), .retry)
+        XCTAssertEqual(request.observe(6, now: 11.5, paused: false), .wait)
+        XCTAssertEqual(request.observe(7.5, now: 13, paused: false), .publish)
+
+        var paused = VLCPlayerController.SeekRequest(seconds: 20, startedAt: 10)
+        XCTAssertEqual(paused.observe(5, now: 15, paused: true), .wait)
+        XCTAssertEqual(paused.observe(20, now: 16, paused: true), .publish)
+    }
+
+    func testVLCRapidScrubsWhilePlayingReachSecondTargetAndKeepAdvancing() async throws {
+        let window = try makeWindow()
+        let root = UIViewController()
+        window.rootViewController = root
+        window.makeKeyAndVisible()
+        let controller = VLCPlayerController()
+        let surface = UIView(frame: root.view.bounds)
+        root.view.addSubview(surface)
+        controller.attachDrawable(to: surface)
+        defer {
+            controller.detachDrawable(from: surface)
+            controller.stop()
+            window.isHidden = true
+        }
+        controller.play(url: try fixture(), startPosition: 0, isLive: false,
+                        onProgressChanged: nil, onPlaybackEnded: nil, onPlaybackFailed: nil)
+        // 从已经超过 4 秒的位置回退，避免视频自然播放到目标时误判为跳转成功。
+        try await waitUntil {
+            controller.isPlaying && controller.hasValidDuration && controller.currentTimeSeconds > 4
+        }
+        controller.seek(to: 9)
+        controller.seek(to: 1)
+        XCTAssertEqual(controller.currentTimeSeconds, 1)
+        try await waitUntil {
+            let actual = Double(controller.mediaPlayer.time.intValue) / 1000
+            return actual > 1.5 && actual < 3.5 && controller.currentTimeSeconds > 1.25
+                && abs(controller.currentTimeSeconds - actual) < 1
+        }
+    }
+
     func testVLCRebindingDoesNotResumeOrLoseThePausedDrawable() async throws {
         let window = try makeWindow()
         let root = UIViewController()
