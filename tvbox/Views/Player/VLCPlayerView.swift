@@ -571,6 +571,10 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
 
     private func resumePlaybackAfterDrawableRebindIfNeeded() {
         guard mediaPlayer.media != nil else { return }
+        #if os(iOS)
+        // 点播切换画面容器不应取消用户暂停，也不能自动重播已结束的剧集。
+        if !isLive, [.paused, .ended, .error, .stopped].contains(mediaPlayer.state) { return }
+        #endif
         if !mediaPlayer.isPlaying,
            mediaPlayer.state != .opening,
            mediaPlayer.state != .buffering {
@@ -597,7 +601,7 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
     private func scheduleDelayedDrawableRebind(for container: UIView) {
         [0.05, 0.18].forEach { delay in
             let workItem = DispatchWorkItem { [weak self, weak container] in
-                guard let self, let container else { return }
+                guard let self, let container, container.window != nil else { return }
                 guard self.lastAttachedContainer === container else { return }
                 guard self.persistentDrawableView.superview === container else { return }
                 self.refreshDrawableBinding()

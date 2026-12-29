@@ -168,6 +168,9 @@ struct SeekTargetClampingTests {
 }
 
 #if os(iOS)
+import AVFoundation
+import SwiftUI
+import UIKit
 import XCTest
 
 final class PlayerFullScreenStateTests: XCTestCase {
@@ -209,6 +212,116 @@ final class PlayerFullScreenStateTests: XCTestCase {
         state.didDismiss()
         XCTAssertFalse(state.didAppear(isPortraitPhone: true))
         XCTAssertEqual(state, .inline)
+    }
+}
+
+@MainActor
+final class PlayerFullScreenPlaybackTests: XCTestCase {
+    private final class Presentation: ObservableObject {
+        @Published var state = PlayerFullScreenState.inline
+    }
+
+    private struct Host: View {
+        @ObservedObject var presentation: Presentation
+        let url: URL
+        let session: SystemPlayerSessionController
+
+        var body: some View {
+            ZStack {
+                Color.black
+                if presentation.state == .inline {
+                    AVPlayerContentView(urlString: url.absoluteString, sharedController: session)
+                }
+            }
+            .playerFullScreenCover($presentation.state) {
+                AVPlayerContentView(urlString: url.absoluteString, isFullScreen: true, sharedController: session)
+            }
+        }
+    }
+
+    func testPresentedPlayerKeepsSamePausedItemAcrossTwoFullScreenCycles() async throws {
+        let presentation = Presentation()
+        let session = SystemPlayerSessionController()
+        let window = try makeWindow()
+        let host = UIHostingController(rootView: Host(presentation: presentation, url: try fixture(), session: session))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            session.stop()
+        }
+        try await waitUntil { session.playerForTesting?.timeControlStatus == .playing }
+        let player = try XCTUnwrap(session.playerForTesting)
+        let item = try XCTUnwrap(player.currentItem)
+        player.pause()
+        for _ in 0..<2 {
+            presentation.state.isPresented = true
+            try await waitUntil { presentation.state == .presented && host.presentedViewController != nil }
+            try await Task.sleep(for: .milliseconds(650))
+            XCTAssertEqual(presentation.state, .presented)
+            XCTAssertTrue(session.playerForTesting === player)
+            XCTAssertTrue(player.currentItem === item)
+            XCTAssertEqual(player.rate, 0)
+            presentation.state.isPresented = false
+            try await waitUntil { presentation.state == .inline && host.presentedViewController == nil }
+            try await Task.sleep(for: .milliseconds(650))
+            XCTAssertTrue(session.playerForTesting === player)
+            XCTAssertTrue(player.currentItem === item)
+            XCTAssertEqual(player.rate, 0)
+        }
+    }
+
+    #if canImport(VLCKitSPM)
+    func testVLCRebindingDoesNotResumeOrLoseThePausedDrawable() async throws {
+        let window = try makeWindow()
+        let root = UIViewController()
+        window.rootViewController = root
+        window.makeKeyAndVisible()
+        let controller = VLCPlayerController()
+        let small = UIView(frame: CGRect(x: 0, y: 0, width: 300, height: 160))
+        let large = UIView(frame: root.view.bounds)
+        defer {
+            controller.detachDrawable(from: large)
+            controller.stop()
+            window.isHidden = true
+        }
+        root.view.addSubview(small)
+        controller.attachDrawable(to: small)
+        let drawable = try XCTUnwrap(small.subviews.first)
+        controller.play(url: try fixture(), startPosition: 0, isLive: false,
+                        onProgressChanged: nil, onPlaybackEnded: nil, onPlaybackFailed: nil)
+        try await waitUntil { controller.isPlaying }
+        controller.togglePlayback()
+        try await waitUntil { controller.mediaPlayer.state == .paused }
+        root.view.addSubview(large)
+        controller.attachDrawable(to: large)
+        small.removeFromSuperview()
+        controller.attachDrawable(to: small)
+        controller.detachDrawable(from: small)
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertTrue(drawable.superview === large)
+        XCTAssertEqual(controller.mediaPlayer.state, .paused)
+    }
+    #endif
+
+    private func makeWindow() throws -> UIWindow {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = try XCTUnwrap(scenes.first { $0.activationState == .foregroundActive })
+        return UIWindow(windowScene: scene)
+    }
+
+    private func fixture() throws -> URL {
+        try XCTUnwrap(Bundle(for: Self.self).url(forResource: "subtitles", withExtension: "mp4"))
+    }
+
+    private func waitUntil(_ predicate: () -> Bool, line: UInt = #line) async throws {
+        for _ in 0..<200 {
+            if predicate() { return }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        throw NSError(domain: "PlayerFullScreenPlaybackTests", code: Int(line),
+                      userInfo: [NSLocalizedDescriptionKey: "Timed out at line \(line)"])
     }
 }
 
