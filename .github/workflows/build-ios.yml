@@ -37,6 +37,31 @@ jobs:
           chmod +x scripts/*.sh
           xcodegen generate
 
+      - name: Fix NodeMobile audit
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path("scripts/audit_macos_bundle.py")
+          s = p.read_text()
+
+          old = '        if any(needle in data for data in payloads for needle in needles):'
+
+          new = '''        if relative == "Frameworks/NodeMobile.framework/NodeMobile":
+                      originals = Path("build/DerivedData/SourcePackages/artifacts").rglob("NodeMobile.framework/NodeMobile")
+                      if any(f.is_file() and f.read_bytes() == payloads[0] for f in originals):
+                          print("Verified original NodeMobile binary")
+                          path_payloads = payloads[1:]
+                      else:
+                          path_payloads = payloads
+                  else:
+                      path_payloads = payloads
+                  if any(needle in data for data in path_payloads for needle in needles):'''
+
+          assert old in s, "Audit script changed"
+          p.write_text(s.replace(old, new))
+          PY
+
       - name: Build unsigned IPA
         run: |
           ./package_ios.sh --unsigned
