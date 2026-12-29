@@ -1,0 +1,50 @@
+name: Build TVBox iOS IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+
+    env:
+      TVBOX_INCLUDE_LOCAL_CONFIG: '0'
+
+    steps:
+      - name: Checkout TVBox 1.3.0
+        uses: actions/checkout@v7
+        with:
+          repository: shareu007/tvbox-Swift-macOS
+          ref: v1.3.0
+          persist-credentials: false
+
+      - name: Setup Xcode
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks
+
+      - name: Install XcodeGen
+        run: |
+          brew list xcodegen || brew install xcodegen
+
+      - name: Prepare scripts
+        run: |
+          chmod +x package_ios.sh
+          chmod +x scripts/*.sh
+          xcodegen generate
+
+      - name: Build unsigned IPA
+        run: |
+          ./package_ios.sh --unsigned
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v7
+        with:
+          name: TVBox-1.3.0-iOS
+          path: build/DerivedData/Packages/*.ipa
+          if-no-files-found: error
+          retention-days: 7
