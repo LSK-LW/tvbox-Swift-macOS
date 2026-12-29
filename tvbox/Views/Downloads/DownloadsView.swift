@@ -125,13 +125,13 @@ private struct OfflinePlaybackView: View {
     @StateObject private var vlc = VLCPlayerController()
     @StateObject private var mpv = MPVPlayerController()
     #if os(iOS)
-    @State private var fullScreen = false
+    @State private var fullScreen = PlayerFullScreenState.inline
     #endif
 
     var body: some View {
-        Group {
+        ZStack {
             #if os(iOS)
-            if fullScreen { Color.black }
+            if fullScreen != .inline { Color.black }
             else { player }
             #else
             player
@@ -142,14 +142,15 @@ private struct OfflinePlaybackView: View {
             .navigationTitle(title)
             .onDisappear {
                 #if os(iOS)
-                guard !fullScreen else { return }
+                guard fullScreen == .inline else { return }
                 #endif
                 system.stopIfNotInPictureInPicture(); vlc.stop(); mpv.stop()
             }
             #if os(iOS)
-            .fullScreenCover(isPresented: $fullScreen) {
+            .playerFullScreenCover($fullScreen) {
                 FullScreenPlayerView(urlString: url.absoluteString, systemController: system,
-                                     vlcController: vlc, mpvController: mpv)
+                                     vlcController: vlc, mpvController: mpv,
+                                     onCloseRequested: { fullScreen.isPresented = false })
             }
             #endif
     }
@@ -163,7 +164,7 @@ private struct OfflinePlaybackView: View {
         #if os(macOS)
         (NSApp.keyWindow ?? NSApp.mainWindow)?.toggleFullScreen(nil)
         #else
-        fullScreen = true
+        fullScreen.isPresented = true
         #endif
     }
 }

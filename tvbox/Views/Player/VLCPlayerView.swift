@@ -495,6 +495,8 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
     }
     #else
     func attachDrawable(to container: UIView) {
+        // 转场时旧容器离开窗口仍可能收到布局回调，不能夺回正在使用的画面。
+        guard container.window != nil, !container.bounds.isEmpty else { return }
         let containerIdentifier = ObjectIdentifier(container)
         let containerSize = container.bounds.size
         let containerChanged = lastDrawableContainerIdentifier != containerIdentifier
@@ -527,11 +529,10 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
     }
     
     func detachDrawable(from container: UIView) {
-        if lastAttachedContainer === container {
-            lastAttachedContainer = nil
-            lastDrawableContainerIdentifier = nil
-            lastDrawableContainerSize = .zero
-        }
+        guard lastAttachedContainer === container else { return }
+        lastAttachedContainer = nil
+        lastDrawableContainerIdentifier = nil
+        lastDrawableContainerSize = .zero
         cancelScheduledRebinds()
         if persistentDrawableView.superview === container {
             persistentDrawableView.removeFromSuperview()

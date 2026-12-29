@@ -168,6 +168,50 @@ struct SeekTargetClampingTests {
 }
 
 #if os(iOS)
+import XCTest
+
+final class PlayerFullScreenStateTests: XCTestCase {
+    func testRepeatedPresentationAndAppearanceOnlyRotateOncePerSession() {
+        var state = PlayerFullScreenState.inline
+        for _ in 0..<10 {
+            state.isPresented = true
+            XCTAssertEqual(state, .presenting)
+            XCTAssertTrue(state.didAppear(isPortraitPhone: true))
+            for _ in 0..<100 {
+                state.isPresented = true
+                XCTAssertFalse(state.didAppear(isPortraitPhone: true))
+                XCTAssertEqual(state, .presented)
+            }
+            state.isPresented = false
+            XCTAssertEqual(state, .dismissing)
+            state.didDismiss()
+            XCTAssertEqual(state, .inline)
+        }
+    }
+
+    func testLandscapeOrTabletDoesNotRotateOnLaterAppearance() {
+        var state = PlayerFullScreenState.inline
+        state.isPresented = true
+        XCTAssertFalse(state.didAppear(isPortraitPhone: false))
+        XCTAssertFalse(state.didAppear(isPortraitPhone: true))
+        XCTAssertTrue(state.isPresented)
+    }
+
+    func testEarlyExitBlocksLateAppearanceAndReopenUntilDismissalCompletes() {
+        var state = PlayerFullScreenState.inline
+        state.isPresented = true
+        state.isPresented = false
+        state.isPresented = false
+        state.isPresented = true
+        XCTAssertFalse(state.didAppear(isPortraitPhone: true))
+        XCTAssertFalse(state.isPresented)
+        XCTAssertEqual(state, .dismissing)
+        state.didDismiss()
+        XCTAssertFalse(state.didAppear(isPortraitPhone: true))
+        XCTAssertEqual(state, .inline)
+    }
+}
+
 @Suite("DetailView landscape player layout bounds")
 struct DetailLandscapePlayerLayoutTests {
     @Test("Landscape player width stays bounded so controls and fullscreen button remain on screen")
